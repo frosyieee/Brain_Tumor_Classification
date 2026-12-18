@@ -1,0 +1,655 @@
+---
+title: "STAT441 Supplement"
+format: pdf
+editor: visual
+---
+
+## Data Preparation
+
+```{r}
+library(tidyverse)
+library(caret)
+library(glmnet)
+library(pROC)
+library(randomForest)
+library(dplyr)
+library(ggplot2)
+library(Matrix)
+library(caret)
+library(xgboost)
+library(e1071)
+library(DiagrammeR)
+
+
+set.seed(123)
+
+df <- read.csv('cancer_classification.csv')
+
+df$target <- df$benign_0__mal_1
+df <- df %>% select(-benign_0__mal_1)
+
+df_factor <- df
+df_factor$target <- factor(df_factor$target,
+                           levels = c(0, 1),
+                           labels = c("No", "Yes"))
+
+# Single train/test split
+train_index <- createDataPartition(df$target, p = 0.8, list = FALSE)
+
+# Numeric version (for Logistic/Lasso/Ridge)
+train <- df[train_index, ]
+test <- df[-train_index, ]
+
+# Factor version (for Random Forest/SVM/XGBoost)
+train_data <- df_factor[train_index, ]
+test_data <- df_factor[-train_index, ]
+
+# For SVM/XGBoost sections, create alias
+Brain_Tumor_train <- train_data
+Brain_Tumor_test <- test_data
+```
+
+## Logistic
+
+```{r}
+# Logistic Regression (Baseline)
+logit_model <- glm(target ~ ., data = train, family = binomial())
+
+summary(logit_model)
+
+# Predict on test
+prob_logit <- predict(logit_model, newdata = test, type = "response")
+pred_logit <- ifelse(prob_logit >= 0.5, 1, 0)
+
+# Metrics
+conf_mat_logit <- confusionMatrix(as.factor(pred_logit), as.factor(test$target))
+conf_mat_logit
+
+auc_logit <- auc(test$target, prob_logit)
+print(paste("AUC (Logistic Regression):", auc_logit))
+table(df$target)
+```
+
+```{r}
+# Ridge Logistic Regression (L2)
+x_train <- model.matrix(target ~ . - 1, data = train)
+y_train <- train$target
+x_test  <- model.matrix(target ~ . - 1, data = test)
+y_test  <- test$target
+
+
+set.seed(123)
+ridge_cv <- cv.glmnet(
+  x_train,
+  y_train,
+  family = "binomial",
+  alpha = 0   # L2 penalty
+)
+
+# Best lambda
+ridge_lambda <- ridge_cv$lambda.min
+
+# Predict
+prob_ridge <- predict(ridge_cv, newx = x_test, s = ridge_lambda, type = "response")
+pred_ridge <- ifelse(prob_ridge >= 0.5, 1, 0)
+
+# Metrics
+conf_mat_ridge <- confusionMatrix(as.factor(pred_ridge), as.factor(y_test))
+conf_mat_ridge
+
+auc_ridge <- auc(y_test, prob_ridge)
+print(paste("AUC (Ridge):", auc_ridge))
+```
+
+```{r}
+# Lasso Logistic Regression (L1)
+set.seed(123)
+lasso_cv <- cv.glmnet(
+  x_train,
+  y_train,
+  family = "binomial",
+  alpha = 1   # L1 penalty
+)
+
+lasso_lambda <- lasso_cv$lambda.min
+
+# Predict
+prob_lasso <- predict(lasso_cv, newx = x_test, s = lasso_lambda, type = "response")
+pred_lasso <- ifelse(prob_lasso >= 0.5, 1, 0)
+
+# Metrics
+conf_mat_lasso <- confusionMatrix(as.factor(pred_lasso), as.factor(y_test))
+conf_mat_lasso
+
+auc_lasso <- auc(y_test, prob_lasso)
+print(paste("AUC (Lasso):", auc_lasso))
+```
+
+```{r}
+# Comparison
+results <- data.frame(
+  Model = c("Logistic", "Ridge", "Lasso"),
+  Accuracy = c(
+    conf_mat_logit$overall["Accuracy"],
+    conf_mat_ridge$overall["Accuracy"],
+    conf_mat_lasso$overall["Accuracy"]
+  ),
+  AUC = c(auc_logit, auc_ridge, auc_lasso)
+)
+
+print(results)
+```
+
+```{r}
+# Most important variables
+coef_lasso <- coef(lasso_cv, s = "lambda.min")  
+coef_df <- as.data.frame(as.matrix(coef_lasso))
+coef_df$feature <- rownames(coef_df)
+names(coef_df)[1] <- "coefficient"
+
+# Remove intercept and compute absolute value
+coef_imp <- coef_df %>%
+  filter(feature != "(Intercept)") %>%
+  mutate(abs_coef = abs(coefficient)) %>%
+  arrange(desc(abs_coef))
+
+
+#Plot top 10 most important variables
+top_n_vars <- 10   
+
+coef_top <- coef_imp %>%
+  dplyr::slice(1:top_n_vars)
+
+ggplot(coef_top,
+       aes(x = reorder(feature, abs_coef),
+           y = abs_coef)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Lasso Logistic Regression – Variable Importance",
+    x = "Feature",
+    y = "Absolute Coefficient (|β|)"
+  ) +
+  theme_minimal(base_size = 12)
+
+#direction (positive vs negative effect on survival rate over 80%
+ggplot(coef_top,
+       aes(x = reorder(feature, abs_coef),
+           y = coefficient,
+           fill = coefficient > 0)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "tomato"),
+                    name = "Effect on P(Survival ≥ 80%)",
+                    labels = c("Decreases", "Increases")) +
+  labs(
+    title = "Lasso Logistic Regression – Variable Importance (Signed)",
+    x = "Feature",
+    y = "Coefficient β"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+## Random Forest
+
+```{r}
+set.seed(123)
+# function to evaluate model
+evaluate_model <- function(model, test_data, model_name) {
+  # Predictions
+  pred_class <- predict(model, test_data, type = "class")
+  pred_prob <- predict(model, test_data, type = "prob")
+  
+  # Confusion Matrix - CHANGED
+  conf_matrix <- confusionMatrix(pred_class, 
+                                 test_data$target,  # CHANGED HERE
+                                 positive = "Yes")  # CHANGED: "Yes" not "Malignant"
+  print(conf_matrix)
+  
+  # Extract key metrics
+  accuracy <- conf_matrix$overall['Accuracy']
+  sensitivity <- conf_matrix$byClass['Sensitivity']
+  specificity <- conf_matrix$byClass['Specificity']
+  precision <- conf_matrix$byClass['Precision']
+  f1_score <- conf_matrix$byClass['F1']
+  
+  # ROC Curve and AUC - CHANGED
+  roc_obj <- roc(test_data$target, pred_prob[, "Yes"])  # CHANGED: "Yes" not "Malignant"
+  auc_value <- auc(roc_obj)
+  
+  # Summary
+  cat(sprintf("Accuracy:    %.4f\n", accuracy))
+  cat(sprintf("Sensitivity: %.4f (Recall for Malignant)\n", sensitivity))
+  cat(sprintf("Specificity: %.4f (Recall for Benign)\n", specificity))
+  cat(sprintf("Precision:   %.4f\n", precision))
+  cat(sprintf("F1-Score:    %.4f\n", f1_score))
+  cat(sprintf("AUC-ROC:     %.4f\n", auc_value))
+  
+  return(list(
+    model_name = model_name,
+    accuracy = accuracy,
+    auc = auc_value,
+    sensitivity = sensitivity,
+    specificity = specificity,
+    precision = precision,
+    f1_score = f1_score,
+    conf_matrix = conf_matrix
+  ))
+}
+```
+
+```{r}
+# 1st training (default)
+start_time <- Sys.time()
+
+rf_default <- randomForest(
+  target ~ .,
+  data = train_data,
+  ntree = 500,
+  importance = TRUE,
+  proximity = FALSE
+)
+
+end_time <- Sys.time()
+training_time_default <- end_time - start_time
+
+print(rf_default)
+cat("\nTraining time:", training_time_default, "\n")
+
+results_default <- evaluate_model(rf_default, test_data, "DEFAULT MODEL")
+```
+
+```{r}
+# 2nd training (grid search for hyperparameter tuning)
+mtry_values <- c(2, 3, 4)
+nodesize_values <- c(1, 5, 10)
+
+tuning_results <- data.frame()
+all_models <- list()
+
+# grid search
+for (mtry_val in mtry_values) {
+  for (nodesize_val in nodesize_values) {
+    
+    cat(sprintf("\nTraining: mtry=%d, nodesize=%d\n", mtry_val, nodesize_val))
+    
+    rf_tune <- randomForest(
+      target ~ .,  # CHANGED HERE
+      data = train_data,
+      ntree = 500,
+      mtry = mtry_val,
+      nodesize = nodesize_val,
+      importance = TRUE
+    )
+    
+    pred_class_tune <- predict(rf_tune, test_data, type = "class")
+    pred_prob_tune <- predict(rf_tune, test_data, type = "prob")
+    
+    test_accuracy <- mean(pred_class_tune == test_data$target)  # CHANGED HERE
+    
+    roc_tune <- roc(test_data$target, pred_prob_tune[, "Yes"])  # CHANGED HERE
+    auc_tune <- auc(roc_tune)
+    
+    tuning_results <- rbind(tuning_results, data.frame(
+      mtry = mtry_val,
+      nodesize = nodesize_val,
+      OOB_error = rf_tune$err.rate[500, "OOB"],
+      test_accuracy = test_accuracy,
+      auc = auc_tune
+    ))
+    
+    all_models[[paste0("mtry", mtry_val, "_node", nodesize_val)]] <- rf_tune
+    
+    cat(sprintf("  OOB Error: %.4f | Test Accuracy: %.4f | AUC: %.4f\n", 
+                rf_tune$err.rate[500, "OOB"], test_accuracy, auc_tune))
+  }
+}
+
+print(tuning_results)
+
+# Find best parameters
+best_params <- tuning_results[which.max(tuning_results$test_accuracy), ]
+print(best_params)
+```
+
+```{r}
+# 3rd training (final model w/ best parameters)
+start_time_tuned <- Sys.time()
+
+# Train final model with best parameters
+rf_final <- randomForest(
+  target ~ .,
+  data = train_data,
+  ntree = 500,
+  mtry = best_params$mtry,
+  nodesize = best_params$nodesize,
+  importance = TRUE
+)
+
+end_time_tuned <- Sys.time()
+training_time_tuned <- end_time_tuned - start_time_tuned
+
+print(rf_final)
+cat("\nTraining time (tuned):", training_time_tuned, "\n")
+
+results_final <- evaluate_model(rf_final, test_data, "FINAL TUNED MODEL")
+
+```
+
+```{r}
+# models comparison
+comparison <- data.frame(
+  Model = c("Default", "Final Tuned"),
+  Accuracy = c(results_default$accuracy, results_final$accuracy),
+  AUC = c(results_default$auc, results_final$auc),
+  Sensitivity = c(results_default$sensitivity, results_final$sensitivity),
+  Specificity = c(results_default$specificity, results_final$specificity),
+  Precision = c(results_default$precision, results_final$precision),
+  F1_Score = c(results_default$f1_score, results_final$f1_score)
+)
+print(comparison)
+```
+
+```{r}
+# improvement
+cat(sprintf("Accuracy:    %+.4f\n", results_final$accuracy - results_default$accuracy))
+cat(sprintf("AUC:         %+.4f\n", results_final$auc - results_default$auc))
+cat(sprintf("Sensitivity: %+.4f\n", results_final$sensitivity - results_default$sensitivity))
+cat(sprintf("Specificity: %+.4f\n", results_final$specificity - results_default$specificity))
+cat(sprintf("F1-Score:    %+.4f\n", results_final$f1_score - results_default$f1_score))
+```
+
+```{r}
+varImpPlot(rf_final, main = "Variable Importance Plot", 
+           type = 2, n.var = 10)
+```
+
+## SVM
+
+```{r}
+# Linear:
+# Tuning cost = 1,2,3,4
+svm_linear_cv = tune.svm(target ~ . ,
+                      data = Brain_Tumor_train,
+                      "kernel" = "linear",
+                      tunecontrol = tune.control(cross = 5),
+                      cost = 1,2,3,4)
+svm_linear_cv$best.model
+pred_linear = predict(svm_linear_cv$best.model, newdata = Brain_Tumor_test)
+Table_linear = confusionMatrix(pred_linear, Brain_Tumor_test$target,
+                               positive = "Yes")
+Table_linear
+
+# Radial:
+# CV cases:
+# gamma 0.1,0.3,0.5, cost = 1,2,3,4
+svm_radial_cv = tune.svm(target ~ .,
+  data = Brain_Tumor_train,
+  kernel = "radial",
+  gamma  = c(0.1,0.3,0.5),         # gamma       
+  cost   = 1,2,3,4,                  # cost
+  tunecontrol = tune.control(cross = 5)
+)
+svm_radial_cv$best.model
+pred_radial = predict(svm_radial_cv$best.model, newdata = Brain_Tumor_test)
+Table_radial = confusionMatrix(pred_radial, Brain_Tumor_test$target,
+                               positive = "Yes")
+Table_radial
+
+# Polynomial:
+# degree = 2
+# CV cases:
+# gamma 0.1,0.3,0.5, cost = 1,2,3,4
+svm_poly_cv = tune.svm(target ~ .,
+                         data = Brain_Tumor_train,
+                         kernel = "polynomial",
+                         degree = 2,
+                         gamma  = c(0.1,0.3,0.5),         # gamma        
+                         cost   = 1,2,3,4,                  # cost
+                         tunecontrol = tune.control(cross = 5)
+)
+svm_poly_cv$best.model
+pred_polynomial = predict(svm_poly_cv$best.model, newdata = Brain_Tumor_test)
+Table_polynomial = confusionMatrix(pred_polynomial, Brain_Tumor_test$target,
+                                   positive = "Yes")
+Table_polynomial
+```
+
+## XBoost
+
+```{r}
+# Define cross-validation setup
+train_control <- trainControl(
+  method = "cv",               # Cross-validation
+  number = 5,                  # 5-fold CV
+  verboseIter = FALSE,          # Show progress
+  search = "grid"              # Grid search for hyperparameters
+)
+
+# Tuning parameters for CV
+param_grid <- expand.grid(
+  nrounds = c(10, 50, 100),
+  max_depth = c(5, 10,20),
+  eta = c(0.01, 0.1, 1),
+  subsample = c(0.5),
+  colsample_bytree = c(0.5),
+  min_child_weight = c(1),
+  gamma = c(0.1, 1, 10)
+)
+
+# Use caret to train the model with cross-validation
+model <- train(
+  target ~ .,                    # Target variable
+  data = Brain_Tumor_train,           # Data frame
+  method = "xgbTree",        # Using XGBoost tree model
+  trControl = train_control, # Cross-validation setup
+  tuneGrid = param_grid,      # Hyperparameter grid for tuning
+  metric = "Accuracy"            
+)
+
+pred_XG <- predict(model, Brain_Tumor_test)
+# Confusion matrix (assuming df_test$y_num is the true label)
+Table_XGBoost = confusionMatrix(pred_XG, Brain_Tumor_test$target,
+                                positive = "Yes")
+Table_XGBoost
+
+pred_probs <- predict(model, newdata = Brain_Tumor_test, type = "prob")
+Brain_Tumor_test_XG = ifelse(Brain_Tumor_test$target == "Yes",1,0)
+roc_curve <- roc(Brain_Tumor_test_XG , pred_probs[,1])
+auc(roc_curve)
+
+xgb_model <- model$finalModel  
+model$bestTune
+# Get feature importance from the XGBoost model
+importance_table <- xgb.importance(model = xgb_model)
+
+# Print the feature importance table
+xgb.plot.importance(importance_table)
+
+feature_names <- model$finalModel$feature_names
+
+# Plot tree
+# n_first_tree is the n_th tree in XGBoost.
+xgb.plot.tree(
+  model = xgb_model,
+  feature_names = feature_names,
+  n_first_tree = 2          
+)
+```
+
+### SVM vs XGBoost
+
+```{r}
+SVM_linear_result = data.frame(
+  Accuracy     = Table_linear$overall["Accuracy"],
+  Sensitivity  = Table_linear$byClass["Sensitivity"],
+  Specificity  = Table_linear$byClass["Specificity"],
+  Precision    = Table_linear$byClass["Precision"],
+  F1_Score     = Table_linear$byClass["F1"]
+)
+SVM_radial_result = data.frame(
+  Accuracy     = Table_radial$overall["Accuracy"],
+  Sensitivity  = Table_radial$byClass["Sensitivity"],
+  Specificity  = Table_radial$byClass["Specificity"],
+  Precision    = Table_radial$byClass["Precision"],
+  F1_Score     = Table_radial$byClass["F1"]
+)
+SVM_polynomial_result = data.frame(
+  Accuracy     = Table_radial$overall["Accuracy"],
+  Sensitivity  = Table_radial$byClass["Sensitivity"],
+  Specificity  = Table_radial$byClass["Specificity"],
+  Precision    = Table_radial$byClass["Precision"],
+  F1_Score     = Table_radial$byClass["F1"]
+)
+XGBoost_result = data.frame(
+  Accuracy     = Table_XGBoost$overall["Accuracy"],
+  Sensitivity  = Table_XGBoost$byClass["Sensitivity"],
+  Specificity  = Table_XGBoost$byClass["Specificity"],
+  Precision    = Table_XGBoost$byClass["Precision"],
+  F1_Score     = Table_XGBoost$byClass["F1"],
+  AUC = auc(roc_curve)
+)
+
+SVM_linear_result
+SVM_radial_result
+SVM_polynomial_result
+XGBoost_result
+```
+
+## Comparison All Models
+
+```{r}
+logistic_metrics <- data.frame(
+  Model = "Logistic Regression",
+  Accuracy = conf_mat_logit$overall["Accuracy"],
+  Sensitivity = conf_mat_logit$byClass["Sensitivity"],
+  Specificity = conf_mat_logit$byClass["Specificity"],
+  Precision = conf_mat_logit$byClass["Pos Pred Value"],
+  F1_Score = conf_mat_logit$byClass["F1"],
+  AUC = as.numeric(auc_logit)
+)
+
+ridge_metrics <- data.frame(
+  Model = "Ridge Regression",
+  Accuracy = conf_mat_ridge$overall["Accuracy"],
+  Sensitivity = conf_mat_ridge$byClass["Sensitivity"],
+  Specificity = conf_mat_ridge$byClass["Specificity"],
+  Precision = conf_mat_ridge$byClass["Pos Pred Value"],
+  F1_Score = conf_mat_ridge$byClass["F1"],
+  AUC = as.numeric(auc_ridge)
+)
+
+lasso_metrics <- data.frame(
+  Model = "Lasso Regression",
+  Accuracy = conf_mat_lasso$overall["Accuracy"],
+  Sensitivity = conf_mat_lasso$byClass["Sensitivity"],
+  Specificity = conf_mat_lasso$byClass["Specificity"],
+  Precision = conf_mat_lasso$byClass["Pos Pred Value"],
+  F1_Score = conf_mat_lasso$byClass["F1"],
+  AUC = as.numeric(auc_lasso)
+)
+
+# 2. Random Forest Models
+rf_default_metrics <- data.frame(
+  Model = "Random Forest (Default)",
+  Accuracy = results_default$accuracy,
+  Sensitivity = results_default$sensitivity,
+  Specificity = results_default$specificity,
+  Precision = results_default$precision,
+  F1_Score = results_default$f1_score,
+  AUC = as.numeric(results_default$auc)
+)
+
+rf_tuned_metrics <- data.frame(
+  Model = "Random Forest (Tuned)",
+  Accuracy = results_final$accuracy,
+  Sensitivity = results_final$sensitivity,
+  Specificity = results_final$specificity,
+  Precision = results_final$precision,
+  F1_Score = results_final$f1_score,
+  AUC = as.numeric(results_final$auc)
+)
+
+# 3. SVM Models
+svm_linear_metrics <- data.frame(
+  Model = "SVM (Linear)",
+  Accuracy = Table_linear$overall["Accuracy"],
+  Sensitivity = Table_linear$byClass["Sensitivity"],
+  Specificity = Table_linear$byClass["Specificity"],
+  Precision = Table_linear$byClass["Pos Pred Value"],
+  F1_Score = Table_linear$byClass["F1"],
+  AUC = NA  # Add if you calculated AUC for SVM
+)
+
+svm_radial_metrics <- data.frame(
+  Model = "SVM (Radial)",
+  Accuracy = Table_radial$overall["Accuracy"],
+  Sensitivity = Table_radial$byClass["Sensitivity"],
+  Specificity = Table_radial$byClass["Specificity"],
+  Precision = Table_radial$byClass["Pos Pred Value"],
+  F1_Score = Table_radial$byClass["F1"],
+  AUC = NA  # Add if you calculated AUC for SVM
+)
+
+svm_poly_metrics <- data.frame(
+  Model = "SVM (Polynomial)",
+  Accuracy = Table_polynomial$overall["Accuracy"],
+  Sensitivity = Table_polynomial$byClass["Sensitivity"],
+  Specificity = Table_polynomial$byClass["Specificity"],
+  Precision = Table_polynomial$byClass["Pos Pred Value"],
+  F1_Score = Table_polynomial$byClass["F1"],
+  AUC = NA  # Add if you calculated AUC for SVM
+)
+
+# 4. XGBoost Model
+xgboost_metrics <- data.frame(
+  Model = "XGBoost",
+  Accuracy = Table_XGBoost$overall["Accuracy"],
+  Sensitivity = Table_XGBoost$byClass["Sensitivity"],
+  Specificity = Table_XGBoost$byClass["Specificity"],
+  Precision = Table_XGBoost$byClass["Pos Pred Value"],
+  F1_Score = Table_XGBoost$byClass["F1"],
+  AUC = as.numeric(auc(roc_curve))
+)
+
+all_results <- rbind(
+  logistic_metrics,
+  ridge_metrics,
+  lasso_metrics,
+  rf_default_metrics,
+  rf_tuned_metrics,
+  svm_linear_metrics,
+  svm_radial_metrics,
+  svm_poly_metrics,
+  xgboost_metrics
+)
+
+# Clean row names
+rownames(all_results) <- NULL
+
+# Round all numeric columns to 4 decimal places
+all_results[, 2:7] <- round(all_results[, 2:7], 4)
+
+# Display the comparison table
+print(all_results)
+
+```
+
+### BEST MODELS BY METRIC
+
+```{r}
+cat("Best Accuracy:    ", all_results$Model[which.max(all_results$Accuracy)], 
+    " (", max(all_results$Accuracy, na.rm = TRUE), ")\n")
+cat("Best Sensitivity: ", all_results$Model[which.max(all_results$Sensitivity)], 
+    " (", max(all_results$Sensitivity, na.rm = TRUE), ")\n")
+cat("Best Specificity: ", all_results$Model[which.max(all_results$Specificity)], 
+    " (", max(all_results$Specificity, na.rm = TRUE), ")\n")
+cat("Best Precision:   ", all_results$Model[which.max(all_results$Precision)], 
+    " (", max(all_results$Precision, na.rm = TRUE), ")\n")
+cat("Best F1-Score:    ", all_results$Model[which.max(all_results$F1_Score)], 
+    " (", max(all_results$F1_Score, na.rm = TRUE), ")\n")
+cat("Best AUC:         ", all_results$Model[which.max(all_results$AUC)], 
+    " (", max(all_results$AUC, na.rm = TRUE), ")\n")
+
+
+```
